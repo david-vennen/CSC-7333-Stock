@@ -162,11 +162,17 @@ def prep_experiment(config: ExperimentConfig) -> PreparedExperiment:
 # Model switch and loop
 # ---------------------------------------------------------------------------
 
-def _make_portfolio(cfg: ExperimentConfig) -> Portfolio:
+def _make_portfolio(cfg: ExperimentConfig, period_start: Optional[str] = None) -> Portfolio:
 	p = Portfolio(initial_cash=cfg.starting_cash)
 	p._starting_holdings = dict(cfg.starting_holdings)
 	if cfg.payday_frequency and cfg.payday_amount:
-		p.set_payday_schedule(cfg.payday_frequency, cfg.payday_amount, cfg.payday_anchor)
+		anchor = cfg.payday_anchor
+		#paychecks start no earlier than this portfolio's period, so a test portfolio
+		#isn't handed every paycheck since the anchor date on its first bar
+		if period_start is not None:
+			if anchor is None or pd.Timestamp(anchor) < pd.Timestamp(period_start):
+				anchor = period_start
+		p.set_payday_schedule(cfg.payday_frequency, cfg.payday_amount, anchor)
 	return p
 
 
@@ -234,7 +240,7 @@ def _run_model_loop(
 		portfolio.apply_due_paydays(ts)
 		
 		prices = {t: _price_at(frames[t], ts) for t in frames}
-		next_prices = {t: _price_at(frames[t], ts) for t in frames}
+		next_prices = {t: _price_at(frames[t], next_ts) for t in frames}
 		if any(np.isnan(v) for v in list(prices.values()) + list(next_prices.values())):
 			continue
 
@@ -366,12 +372,12 @@ def run(experiment: PreparedExperiment) -> ExperimentResult:
 	for model_type in cfg.models_to_test:
 		agents = _create_agents(cfg, model_type)
 		allocator = RankedAllocator()
-		_run_model_loop(cfg, agents, experiment.train_frames, _make_portfolio(cfg), allocator, train=True)
-		test_port = _make_portfolio(cfg)
+		_run_model_loop(cfg, agents, experiment.train_frames, _make_portfolio(cfg, cfg.train_start), allocator, train=True)
+		test_port = _make_portfolio(cfg, cfg.test_start)
 		_run_model_loop(cfg, agents, experiment.test_frames, test_port, allocator, train=False)
 		model_results.append(ModelResult(model_type=model_type, **_metrics(test_port, cfg.starting_cash)))
 
-	spy_port = _make_portfolio(cfg)
+	spy_port = _make_portfolio(cfg, cfg.test_start)
 	_run_spy_control(experiment.spy_test, spy_port, cfg.spy_ticker)
 	model_results.append(ModelResult(model_type="spy_control", **_metrics(spy_port, cfg.starting_cash)))
 
