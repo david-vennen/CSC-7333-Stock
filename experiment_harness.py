@@ -316,12 +316,21 @@ def _metrics(portfolio: Portfolio, initial_cash: float) -> Dict[str, Any]:
 			"max_drawdown": None, "num_trades": len(portfolio.trade_history),
 			"equity_curve": [],
 		}
-	values = equity["portfolio_value"].astype(float).values
-	rets = pd.Series(values).pct_change().dropna()
+	#one value per trading day (last bar of each date). sharpe then uses daily returns for any bar size,
+	#and paycheck deposits are subtracted so they aren't counted as investment gains
+	eq = equity.copy()
+	if "deposits" not in eq.columns:
+		eq["deposits"] = 0.0
+	eq["date"] = pd.to_datetime(eq["datetime"]).dt.normalize()
+	daily = eq.groupby("date")[["portfolio_value", "deposits"]].last()
+	values = daily["portfolio_value"].astype(float)
+	flows = daily["deposits"].astype(float).diff().fillna(0.0)
+	prev = values.shift(1)
+	rets = ((values - prev - flows) / prev).dropna()
 	sharpe = float(np.sqrt(252) * rets.mean() / rets.std()) if len(rets) > 1 and rets.std() > 0 else None
-	peak = np.maximum.accumulate(values)
-	dd = (values - peak) / np.where(peak == 0, 1, peak)
-	final = float(values[-1])
+	growth = (1.0 + rets).cumprod()
+	dd = growth / growth.cummax() - 1.0
+	final = float(equity["portfolio_value"].iloc[-1])
 	return {
 		"final_value": final,
 		"total_return": (final - basis) / basis if basis else 0.0,

@@ -228,12 +228,12 @@ class Portfolio:
 		'''Record portfolio value at each timestep'''
 		if not hasattr(self, 'equity_curve'):
 			self.equity_curve = []
-		self.equity_curve.append({'datetime': dt, 'portfolio_value': current_value})
-
+		self.equity_curve.append({'datetime': dt, 'portfolio_value': current_value,
+		                          'deposits': self.total_paydays_received()})
 	def get_equity_curve(self) -> pd.DataFrame:
 		'''Return equity curve as DataFrame'''
 		if not hasattr(self, 'equity_curve'):
-			return pd.DataFrame(columns=['datetime', 'portfolio_value'])
+			return pd.DataFrame(columns=['datetime', 'portfolio_value', 'deposits'])
 		return pd.DataFrame(self.equity_curve)
 
 	def save_final_portfolio(self, filepath: str, current_prices: Dict[str, float]):
