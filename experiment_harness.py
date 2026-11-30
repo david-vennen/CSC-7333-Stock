@@ -256,7 +256,7 @@ def _run_model_loop(
 			signals[ticker] = action
 			scores[ticker] = float(agent.get_q_value(state, action))
 
-		allocator.allocate(signals, scores, portfolio, prices)
+		alloc_results = allocator.allocate(signals, scores, portfolio, prices)
 
 		reward_fn = getattr(next(iter(agents.values())), "reward", None)
 		local_rewards, _ = attribute_rewards(
@@ -266,7 +266,7 @@ def _run_model_loop(
 			value_before=value_before,
 			agents=agents,
 			signals=signals,
-			results={},
+			results=alloc_results,
 			reward_fn=reward_fn,
 			trades_before=trades_before,
 		)
