@@ -205,6 +205,7 @@ def _price_at(df: pd.DataFrame, ts)->float:
 		return float(price)
 	except (TypeError, ValueError):
 		return np.nan
+		
 def _run_model_loop(
 	cfg: ExperimentConfig,
 	agents: Dict[str, Any],
@@ -325,7 +326,27 @@ def _metrics(portfolio: Portfolio, initial_cash: float) -> Dict[str, Any]:
 		"equity_curve": equity.to_dict(orient="records"),
 	}
 
+def _save_audit(portfolio: Portfolio, model_type: str, experiment_id: str, output_dir:str, final_prices: Dict[str, float])->None:
+	"""Write trade history, final holdings, equity curve and a short summary for one portfolio"""
+	out = Path(output_dir)
+	out.mkdir(parents=True, exist_ok=True)
+	base = out / f"{experiment_id}_{model_type}"
+	
+	#full trade log
+	portfolio.save_trade_history(str(base)+"_trades.csv")
+	#final holdings and summary
+	portfolio.save_final_portfolio(str(base)+"_final.csv", final_prices)
+	#equity curve and plot
+	portfolio.save_equity_curve(str(base)+"_equity.csv")
+	#terminal print summary
+	n_buy = sum(1 for t in portfolio.trade_history if t.buy_sell == "buy")
+	n_sell = sum(1 for t in portfolio.trade_history if t.buy_sell == "sell")
+	realized = sum(t.realized_pnl for t in portfolio.trade_history)
+	print(f"[{model_type}] trades={len(portfolio.trade_history)} ")
+	print(f"(buy={n_buy}, sell={n_sell}) realized_pnl={realized:,.2f} ")
+	print(f"final_cash={portfolio.cash:,.2f}\n")
 
+	
 def _save_and_plot(result: ExperimentResult, output_dir: str) -> None:
 	out = Path(output_dir)
 	out.mkdir(parents=True, exist_ok=True)
@@ -361,16 +382,19 @@ def _save_and_plot(result: ExperimentResult, output_dir: str) -> None:
 def run(experiment: PreparedExperiment) -> ExperimentResult:
 	cfg = experiment.config
 	model_results: List[ModelResult] = []
+	portfolios: Dict[str, Portfolio]={}
 	t0 = time.time()
 
 	for model_type in cfg.models_to_test:
 		agents = _create_agents(cfg, model_type)
 		allocator = RankedAllocator()
+		print("Training beginning...")
 		_run_model_loop(cfg, agents, experiment.train_frames, _make_portfolio(cfg), allocator, train=True)
 		test_port = _make_portfolio(cfg)
+		print("Testing beginning...")
 		_run_model_loop(cfg, agents, experiment.test_frames, test_port, allocator, train=False)
 		model_results.append(ModelResult(model_type=model_type, **_metrics(test_port, cfg.starting_cash)))
-
+	print("Spy control running...")
 	spy_port = _make_portfolio(cfg)
 	_run_spy_control(experiment.spy_test, spy_port, cfg.spy_ticker)
 	model_results.append(ModelResult(model_type="spy_control", **_metrics(spy_port, cfg.starting_cash)))
@@ -392,6 +416,20 @@ def run(experiment: PreparedExperiment) -> ExperimentResult:
 		training_time_seconds=time.time() - t0,
 	)
 	_save_and_plot(result, cfg.output_dir)
+	#audit 
+	last_prices = {}
+	try:
+		if experiment.test_frames:
+			for t, df in experiment.test_frames.items():
+				if not df.empty and "close" in df.columns:
+					last_prices[t] = float(df["close"].iloc[-1])
+		if experiment.spy_test is not None and not experiment.spy_test.empty and "close" in experiment.spy_test.columns:
+			last_prices[cfg.spy_ticker] = float(experiment.spy_test["close"].iloc[-1])
+	except Exception as e:
+		print(f"warning: could not build last_prices ({e}")
+	for name, port in portfolios.items():
+		_save_audit(port, name, result.experiment_id, cfg.output_dir, last_prices)
+			
 	return result
 
 
