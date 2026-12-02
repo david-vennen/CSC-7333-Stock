@@ -15,7 +15,7 @@ class QReward:
 		self,
 		realized_bonus : float = .5,
 		loss_penalty_scale: float = 1.0,
-		cost_penalty: float = .05,
+		cost_penalty: float = .0005, # changed to match DQN, this is important when fixing the turnover
 		clip: float = .15,
 	):
 		"""

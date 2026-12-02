@@ -162,11 +162,17 @@ def prep_experiment(config: ExperimentConfig) -> PreparedExperiment:
 # Model switch and loop
 # ---------------------------------------------------------------------------
 
-def _make_portfolio(cfg: ExperimentConfig) -> Portfolio:
+def _make_portfolio(cfg: ExperimentConfig, period_start: Optional[str] = None) -> Portfolio:
 	p = Portfolio(initial_cash=cfg.starting_cash)
 	p._starting_holdings = dict(cfg.starting_holdings)
 	if cfg.payday_frequency and cfg.payday_amount:
-		p.set_payday_schedule(cfg.payday_frequency, cfg.payday_amount, cfg.payday_anchor)
+		anchor = cfg.payday_anchor
+		#paychecks start no earlier than this portfolio's period, so a test portfolio
+		#isn't handed every paycheck since the anchor date on its first bar
+		if period_start is not None:
+			if anchor is None or pd.Timestamp(anchor) < pd.Timestamp(period_start):
+				anchor = period_start
+		p.set_payday_schedule(cfg.payday_frequency, cfg.payday_amount, anchor)
 	return p
 
 
@@ -205,7 +211,6 @@ def _price_at(df: pd.DataFrame, ts)->float:
 		return float(price)
 	except (TypeError, ValueError):
 		return np.nan
-		
 def _run_model_loop(
 	cfg: ExperimentConfig,
 	agents: Dict[str, Any],
@@ -235,7 +240,7 @@ def _run_model_loop(
 		portfolio.apply_due_paydays(ts)
 		
 		prices = {t: _price_at(frames[t], ts) for t in frames}
-		next_prices = {t: _price_at(frames[t], ts) for t in frames}
+		next_prices = {t: _price_at(frames[t], next_ts) for t in frames}
 		if any(np.isnan(v) for v in list(prices.values()) + list(next_prices.values())):
 			continue
 
@@ -251,7 +256,7 @@ def _run_model_loop(
 			signals[ticker] = action
 			scores[ticker] = float(agent.get_q_value(state, action))
 
-		allocator.allocate(signals, scores, portfolio, prices)
+		alloc_results = allocator.allocate(signals, scores, portfolio, prices)
 
 		reward_fn = getattr(next(iter(agents.values())), "reward", None)
 		local_rewards, _ = attribute_rewards(
@@ -261,7 +266,7 @@ def _run_model_loop(
 			value_before=value_before,
 			agents=agents,
 			signals=signals,
-			results={},
+			results=alloc_results,
 			reward_fn=reward_fn,
 			trades_before=trades_before,
 		)
@@ -311,12 +316,21 @@ def _metrics(portfolio: Portfolio, initial_cash: float) -> Dict[str, Any]:
 			"max_drawdown": None, "num_trades": len(portfolio.trade_history),
 			"equity_curve": [],
 		}
-	values = equity["portfolio_value"].astype(float).values
-	rets = pd.Series(values).pct_change().dropna()
+	#one value per trading day (last bar of each date). sharpe then uses daily returns for any bar size,
+	#and paycheck deposits are subtracted so they aren't counted as investment gains
+	eq = equity.copy()
+	if "deposits" not in eq.columns:
+		eq["deposits"] = 0.0
+	eq["date"] = pd.to_datetime(eq["datetime"]).dt.normalize()
+	daily = eq.groupby("date")[["portfolio_value", "deposits"]].last()
+	values = daily["portfolio_value"].astype(float)
+	flows = daily["deposits"].astype(float).diff().fillna(0.0)
+	prev = values.shift(1)
+	rets = ((values - prev - flows) / prev).dropna()
 	sharpe = float(np.sqrt(252) * rets.mean() / rets.std()) if len(rets) > 1 and rets.std() > 0 else None
-	peak = np.maximum.accumulate(values)
-	dd = (values - peak) / np.where(peak == 0, 1, peak)
-	final = float(values[-1])
+	growth = (1.0 + rets).cumprod()
+	dd = growth / growth.cummax() - 1.0
+	final = float(equity["portfolio_value"].iloc[-1])
 	return {
 		"final_value": final,
 		"total_return": (final - basis) / basis if basis else 0.0,
@@ -326,27 +340,7 @@ def _metrics(portfolio: Portfolio, initial_cash: float) -> Dict[str, Any]:
 		"equity_curve": equity.to_dict(orient="records"),
 	}
 
-def _save_audit(portfolio: Portfolio, model_type: str, experiment_id: str, output_dir:str, final_prices: Dict[str, float])->None:
-	"""Write trade history, final holdings, equity curve and a short summary for one portfolio"""
-	out = Path(output_dir)
-	out.mkdir(parents=True, exist_ok=True)
-	base = out / f"{experiment_id}_{model_type}"
-	
-	#full trade log
-	portfolio.save_trade_history(str(base)+"_trades.csv")
-	#final holdings and summary
-	portfolio.save_final_portfolio(str(base)+"_final.csv", final_prices)
-	#equity curve and plot
-	portfolio.save_equity_curve(str(base)+"_equity.csv")
-	#terminal print summary
-	n_buy = sum(1 for t in portfolio.trade_history if t.buy_sell == "buy")
-	n_sell = sum(1 for t in portfolio.trade_history if t.buy_sell == "sell")
-	realized = sum(t.realized_pnl for t in portfolio.trade_history)
-	print(f"[{model_type}] trades={len(portfolio.trade_history)} ")
-	print(f"(buy={n_buy}, sell={n_sell}) realized_pnl={realized:,.2f} ")
-	print(f"final_cash={portfolio.cash:,.2f}\n")
 
-	
 def _save_and_plot(result: ExperimentResult, output_dir: str) -> None:
 	out = Path(output_dir)
 	out.mkdir(parents=True, exist_ok=True)
@@ -382,20 +376,17 @@ def _save_and_plot(result: ExperimentResult, output_dir: str) -> None:
 def run(experiment: PreparedExperiment) -> ExperimentResult:
 	cfg = experiment.config
 	model_results: List[ModelResult] = []
-	portfolios: Dict[str, Portfolio]={}
 	t0 = time.time()
 
 	for model_type in cfg.models_to_test:
 		agents = _create_agents(cfg, model_type)
 		allocator = RankedAllocator()
-		print("Training beginning...")
-		_run_model_loop(cfg, agents, experiment.train_frames, _make_portfolio(cfg), allocator, train=True)
-		test_port = _make_portfolio(cfg)
-		print("Testing beginning...")
+		_run_model_loop(cfg, agents, experiment.train_frames, _make_portfolio(cfg, cfg.train_start), allocator, train=True)
+		test_port = _make_portfolio(cfg, cfg.test_start)
 		_run_model_loop(cfg, agents, experiment.test_frames, test_port, allocator, train=False)
 		model_results.append(ModelResult(model_type=model_type, **_metrics(test_port, cfg.starting_cash)))
-	print("Spy control running...")
-	spy_port = _make_portfolio(cfg)
+
+	spy_port = _make_portfolio(cfg, cfg.test_start)
 	_run_spy_control(experiment.spy_test, spy_port, cfg.spy_ticker)
 	model_results.append(ModelResult(model_type="spy_control", **_metrics(spy_port, cfg.starting_cash)))
 
@@ -416,20 +407,6 @@ def run(experiment: PreparedExperiment) -> ExperimentResult:
 		training_time_seconds=time.time() - t0,
 	)
 	_save_and_plot(result, cfg.output_dir)
-	#audit 
-	last_prices = {}
-	try:
-		if experiment.test_frames:
-			for t, df in experiment.test_frames.items():
-				if not df.empty and "close" in df.columns:
-					last_prices[t] = float(df["close"].iloc[-1])
-		if experiment.spy_test is not None and not experiment.spy_test.empty and "close" in experiment.spy_test.columns:
-			last_prices[cfg.spy_ticker] = float(experiment.spy_test["close"].iloc[-1])
-	except Exception as e:
-		print(f"warning: could not build last_prices ({e}")
-	for name, port in portfolios.items():
-		_save_audit(port, name, result.experiment_id, cfg.output_dir, last_prices)
-			
 	return result
 
 
