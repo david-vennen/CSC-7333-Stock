@@ -193,7 +193,8 @@ class DQNAgent:
 		from .dqn_state import DQNState
 		from ..q_reward import QReward
 
-		state_cfg = {"include_position": False, **(state_cfg or {})}
+		#changed include_position to true for one DQN per ticker. 
+		state_cfg = {"include_position": True, **(state_cfg or {})}
 		if state_cfg.get("lookback", 1) != 1:
 			raise ValueError("the harness builds states one row at a time; use lookback=1")
 		state = DQNState(**state_cfg).fit(train_frames)

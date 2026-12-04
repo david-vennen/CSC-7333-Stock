@@ -1,7 +1,7 @@
 #allocator.py
 
 class RankedAllocator:
-	def allocate(self, signals,scores, portfolio, prices):
+	def allocate(self, signals,scores, portfolio, prices,ts=None):
 		"""
 		singals: dict[ticker, "buy"|"sell"|"hold"]
 		portfolio: current holdings and cash
@@ -26,7 +26,7 @@ class RankedAllocator:
 			fraction = 1.0-.75 * (i/max(len(sells)-1, 1))
 			shares = portfolio.get_total_shares(ticker)*fraction
 			if shares > 0:
-				portfolio.sell(None, ticker, shares, prices[ticker])
+				portfolio.sell(ts, ticker, shares, prices[ticker])
 				
 
 		#buys. spends half of remaining cash on highest rank buy each iteration
@@ -37,7 +37,7 @@ class RankedAllocator:
 			if spend <= 0 or prices[ticker] <=0:
 				continue
 			qty = spend / prices[ticker]
-			if portfolio.buy(None, ticker, qty, prices[ticker]):
+			if portfolio.buy(ts, ticker, qty, prices[ticker]):
 				cash = portfolio.cash
 
 		# build results

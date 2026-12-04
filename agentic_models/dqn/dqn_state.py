@@ -78,7 +78,7 @@ class DQNState:
 		pooled = pd.concat([self._raw_features(f) for f in frames]).replace([np.inf, -np.inf], np.nan)
 		self.mean = pooled.mean().to_numpy()
 		self.std = pooled.std().to_numpy()
-		self.std[~np.isfinite(self.std) | (self.std < 1e-12)] = 1.0
+		self.std= np.where(~np.isfinite(self.std) | (self.std < 1e-12), 1.0, self.std)
 		return self
 
 	# ---------- transforming ----------
@@ -123,7 +123,7 @@ class DQNState:
 		self._check_fitted()
 		if self.lookback != 1:
 			raise ValueError("build_from_row only supports lookback=1; use transform()+observation()")
-		x = row.reindex(self.feature_cols).to_numpy(dtype=np.float64)
+		x = row.reindex(self.feature_cols).to_numpy(dtype=np.float64, copy=True)
 		if self._price_scaled_mask.any():
 			x[self._price_scaled_mask] /= float(row["close"])
 		x = (x - self.mean) / self.std
@@ -132,6 +132,30 @@ class DQNState:
 			x = np.append(x, position)
 		return x.astype(np.float32)
 
+	def build_from_rows(self, rows: Dict[str, pd.Series], positions: Dict[str,float])->np.ndarray:
+		"""
+		Aggregate version where a single DQNAgent acts over all tickers in an experiment
+		rows: {ticker:Series with feature colums + close}
+		positions: {ticker:current shares}
+		Returns a single float32 vector: [features_ticker0,pos0, features_ticker1,pos1, ...]
+		"""
+		self._check_fitted()
+		if self.lookback!=1:
+			raise ValueError("build_from_rows only supports lookback=1")
+
+		parts = []
+		for ticker in sorted(rows):
+			row = rows[ticker]
+			x = row.reindex(self.feature_cols).to_numpy(dtype=np.float64,copy=True)
+			if self._price_scaled_mask.any():
+				x[self._price_scaled_mask] /=float(row["close"])
+			x = (x-self.mean) / self.std
+			x= np.clip(np.nan_to_num(x, nan=0.0, posinf=self.clip, neginf=-self.clip), -self.clip, self.clip)
+			if self.include_position:
+				x=np.append(x, float(positions.get(ticker, 0.0)))
+			parts.append(x)
+		return np.concatenate(parts).astype(np.float32)
+		
 	@property
 	def _price_scaled_mask(self) -> np.ndarray:
 		return np.array([c in PRICE_SCALED_COLS for c in self.feature_cols])

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import time
+import copy
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from pathlib import Path
@@ -22,14 +23,20 @@ from typing import Any, Dict, List, Optional
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import torch
 
 from agentic_models.state_builder import build_state_frame
+from agentic_models.dqn import DQNAgent, DQNConfig
+from agentic_models.dqn.dqn_state import DQNState
 from simulated_market.allocator import RankedAllocator, attribute_rewards
 from simulated_market.trading_environment import Portfolio
 from agentic_models.tabular_q.tabularq_agent import TabularQAgent
 from agentic_models.tabular_q.tabularq_state import TabularQState
+from agentic_models.dqn.dqn_network import QNetwork
+from agentic_models.dqn.dqn_replay import ReplayBuffer
 from data_prep.stock_data_loader import StockDataLoader
 
+DEBUG = False
 
 # ---------------------------------------------------------------------------
 # Config
@@ -100,7 +107,8 @@ class ExperimentResult:
 
 MODEL_STATE_CLASS = {
 	"tabularq": TabularQState,
-	# "dqn": DQNState,
+	"dqn": DQNState,
+	"dqn_aggregate": DQNState,
 }
 
 
@@ -176,7 +184,11 @@ def _make_portfolio(cfg: ExperimentConfig, period_start: Optional[str] = None) -
 	return p
 
 
-def _create_agents(cfg: ExperimentConfig, model_type: str) -> Dict[str, Any]:
+def _create_agents(
+	cfg: ExperimentConfig, 
+	model_type: str,
+	train_frames: Dict[str,pd.DataFrame] | None = None,
+) -> Dict[str, Any]:
 	if model_type == "tabularq":
 		return {
 			t: TabularQAgent(
@@ -185,8 +197,47 @@ def _create_agents(cfg: ExperimentConfig, model_type: str) -> Dict[str, Any]:
 			)
 			for t in cfg.tickers
 		}
-	if model_type == "dqn":
-		raise NotImplementedError("DQN factory not yet wired")
+	if model_type in ("dqn", "dqn_aggregate"):
+		if not train_frames:
+			raise ValueError(f"({model_type} requires train_frames")
+
+		if model_type == "dqn":
+			#one agent per ticker in line with tabularq
+			agents={}
+			for ticker in cfg.tickers:
+				single = {ticker:train_frames[ticker]}
+				n_transitions = (len(train_frames[ticker])-1)
+				agent = DQNAgent.for_harness(
+					single, DQNConfig(
+						warmup_steps=500,
+						batch_size=64,
+						eps_decay_steps=max(1,n_transitions //2),
+						seed = cfg.seed,
+					),
+				)
+				agents[ticker]=agent
+			return agents
+		#dqn aggregate: one agent for all tickers
+		n_transitions = (len(next(iter(train_frames.values())))-1)*len(cfg.tickers)
+		agent = DQNAgent.for_harness(
+			train_frames, 
+			DQNConfig(
+				warmup_steps = 500,
+				batch_size=64, 
+				eps_decay_steps=n_transitions//2,
+				seed=cfg.seed,
+			),
+		)
+		n_tickers = len(cfg.tickers)
+		new_dim = agent.state.state_dim *n_tickers
+		agent.q_net = QNetwork(new_dim, agent.config.n_actions,agent.config.hidden_sizes, agent.config.dropout).to(agent.device)
+		agent.target_net = copy.deepcopy(agent.q_net).eval()
+		for p in agent.target_net.parameters():
+			p.requires_grad_(False)
+		agent.optimizer = torch.optim.Adam(agent.q_net.parameters(), lr=agent.config.lr, weight_decay=agent.config.weight_decay)
+		agent.state_dim = new_dim
+		agent.buffer = ReplayBuffer(agent.config.buffer_size, new_dim, seed=agent.config.seed)
+		return {t:agent for t in cfg.tickers}
 	raise ValueError(f"Unknown model: {model_type}")
 
 
@@ -218,6 +269,7 @@ def _run_model_loop(
 	portfolio: Portfolio,
 	allocator: RankedAllocator,
 	train: bool,
+	splits:Dict[str, Dict[str,float]] | None = None,
 ) -> None:
 	frames = _align(frames)
 	if not frames:
@@ -225,8 +277,10 @@ def _run_model_loop(
 	timestamps = next(iter(frames.values())).index
 	if len(timestamps) < 2:
 		return
+
+	is_aggregate = len(agents) >1 and len({id(a) for a in agents.values()}) == 1
 	saved_eps = {}
-	if not train:
+	if not train and not is_aggregate:
 		for t, agent in agents.items():
 			if hasattr(agent, "epsilon"):
 				saved_eps[t] = agent.epsilon
@@ -234,10 +288,17 @@ def _run_model_loop(
 				
 	last_period = None
 	last_day = None
-	
+
+	if DEBUG:
+		print_count_action_q = 0
+		print_count_alloc = 0
+		print_count_reward = 0
+		print_count_aggregate_action = 0
+		
 	for i in range(len(timestamps) - 1):
 		ts, next_ts = timestamps[i], timestamps[i + 1]
 		portfolio.apply_due_paydays(ts)
+		portfolio.apply_splits(ts, splits)
 		
 		prices = {t: _price_at(frames[t], ts) for t in frames}
 		next_prices = {t: _price_at(frames[t], next_ts) for t in frames}
@@ -248,17 +309,52 @@ def _run_model_loop(
 		trades_before = len(portfolio.trade_history)
 
 		states, signals, scores = {}, {}, {}
-		for ticker, agent in agents.items():
-			row = frames[ticker].loc[ts]
-			state = agent.state.build_from_row(row) if hasattr(agent, "state") else row
+		
+		if is_aggregate:
+			agent = next(iter(agents.values()))
+			rows = {t:frames[t].loc[ts] for t in frames}
+			positions = {t: portfolio.get_total_shares(t) for t in frames}
+			state = agent.state.build_from_rows(rows, positions)
 			action = agent.select_action(state)
-			states[ticker] = state
-			signals[ticker] = action
-			scores[ticker] = float(agent.get_q_value(state, action))
+			if DEBUG:
+				if not train and print_count_aggregate_action <5:
+					print(action,agent._cached_q(state))
+					print_count_aggregate_action+=1
+			for ticker in frames:
+				states[ticker] = state
+				signals[ticker] = action
+				scores[ticker] = float(agent.get_q_value(state, action))
+		else:
+			for ticker, agent in agents.items():	
+				row = frames[ticker].loc[ts]
+				if hasattr(agent, "state") and hasattr(agent.state,"include_position") and agent.state.include_position:
+					shares = portfolio.get_total_shares(ticker)
+					state = agent.state.build_from_row(row, position=shares) if hasattr(agent, "state") else row
+				else:
+					state = agent.state.build_from_row(row) if hasattr(agent, "state") else row
+				
+				action = agent.select_action(state)
+				states[ticker] = state
+				signals[ticker] = action
+				scores[ticker] = float(agent.get_q_value(state, action))
+				if DEBUG and print_count_action_q < 3:
+					print(f"{ticker}: action = {action} q = {scores[ticker]:.4f}")
+					print_count_action_q += 1
+					
+		
+		alloc_results = allocator.allocate(signals, scores, portfolio, prices,ts)
+		if DEBUG and any (a=="buy" for a in signals.values()) and print_count_alloc <5:
+			print(signals)
+			print(alloc_results)
+			print_count_alloc +=1
 
-		alloc_results = allocator.allocate(signals, scores, portfolio, prices)
-
+			
+		print_count = 0	
 		reward_fn = getattr(next(iter(agents.values())), "reward", None)
+		if DEBUG and print_count_reward < 3:
+			print(f"reward_fn is {reward_fn}")
+			print_count_reward += 1
+			
 		local_rewards, _ = attribute_rewards(
 			portfolio=portfolio,
 			prices_before=prices,
@@ -271,18 +367,38 @@ def _run_model_loop(
 			trades_before=trades_before,
 		)
 
+		
 		if train and reward_fn is not None:
-			for ticker, agent in agents.items():
-				next_state = (
-					agent.state.build_from_row(frames[ticker].loc[next_ts])
-					if hasattr(agent, "state") else frames[ticker].loc[next_ts]
-				)
+			#aggregate dqn
+			if is_aggregate:
+				agent = next(iter(agents.values()))
+				next_rows = {t: frames[t].loc[next_ts] for t in frames}
+				next_positions = {t: portfolio.get_total_shares(t) for t in frames}
+				next_state = agent.state.build_from_rows(next_rows, next_positions)
 				agent.update(
-					states[ticker], signals[ticker],
-					local_rewards.get(ticker, 0.0), next_state,
+					states[next(iter(frames))],
+					signals[next(iter(frames))],
+					local_rewards.get(next(iter(frames)),0.0),
+					next_state,
 				)
-				if hasattr(agent, "epsilon") and cfg.epsilon_decay < 1.0:
-					agent.epsilon = max(cfg.epsilon_min, agent.epsilon * cfg.epsilon_decay)
+			
+			else:
+				for ticker, agent in agents.items():
+					row=frames[ticker].loc[next_ts]
+					if hasattr(agent, "state") and hasattr(agent.state, "include_position") and agent.state.include_position: 
+						shares = portfolio.get_total_shares(ticker)
+						next_state = (
+							agent.state.build_from_row(frames[ticker].loc[next_ts], position=shares)
+							if hasattr(agent, "state") else frames[ticker].loc[next_ts]
+						)
+					else:
+						next_state = agent.state.build_from_row(row) if hasattr(agent, "state") else row
+					agent.update(
+						states[ticker], signals[ticker],
+						local_rewards.get(ticker, 0.0), next_state,
+					)
+			if hasattr(agent, "epsilon") and cfg.epsilon_decay < 1.0:
+				agent.epsilon = max(cfg.epsilon_min, agent.epsilon * cfg.epsilon_decay)
 
 		portfolio.record_equity(ts, portfolio.get_current_value(prices))
 
@@ -293,6 +409,7 @@ def _run_model_loop(
 def _run_spy_control(spy_frame: Optional[pd.DataFrame], portfolio: Portfolio, spy_ticker: str) -> None:
 	if spy_frame is None or spy_frame.empty or "close" not in spy_frame.columns:
 		return
+	print("Running SPY control...")
 	for ts in spy_frame.index:
 		portfolio.apply_due_paydays(ts)
 		price = _price_at(spy_frame, ts)
@@ -342,11 +459,12 @@ def _metrics(portfolio: Portfolio, initial_cash: float) -> Dict[str, Any]:
 
 
 def _save_and_plot(result: ExperimentResult, output_dir: str) -> None:
-	out = Path(output_dir)
+	out = Path(output_dir) / result.experiment_id
 	out.mkdir(parents=True, exist_ok=True)
+	#json results
 	with (out / f"{result.experiment_id}.json").open("w") as f:
 		json.dump(result.to_dict(), f, indent=2, default=str)
-
+	#plot
 	fig, axes = plt.subplots(1, 2, figsize=(14, 5))
 	ax = axes[0]
 	for mr in result.model_results:
@@ -373,21 +491,46 @@ def _save_and_plot(result: ExperimentResult, output_dir: str) -> None:
 	plt.close(fig)
 
 
-def run(experiment: PreparedExperiment) -> ExperimentResult:
+def run(experiment: PreparedExperiment, splits:Dict[str,Dict[str,float]] | None = None) -> ExperimentResult:
+
+	splits=splits or {}
 	cfg = experiment.config
+	out = Path(cfg.output_dir) / experiment.experiment_id
+
 	model_results: List[ModelResult] = []
 	t0 = time.time()
 
 	for model_type in cfg.models_to_test:
-		agents = _create_agents(cfg, model_type)
+		#prep agent
+		agents = _create_agents(cfg, model_type, experiment.train_frames)
 		allocator = RankedAllocator()
-		_run_model_loop(cfg, agents, experiment.train_frames, _make_portfolio(cfg, cfg.train_start), allocator, train=True)
+		#train model
+		print(f"Training {model_type}...")
+		_run_model_loop(cfg, agents, experiment.train_frames, _make_portfolio(cfg, cfg.train_start), allocator, train=True, splits=splits)
+		#create portfolios to track trades
 		test_port = _make_portfolio(cfg, cfg.test_start)
-		_run_model_loop(cfg, agents, experiment.test_frames, test_port, allocator, train=False)
+		#run model
+		print(f"Testing {model_type}...")
+		_run_model_loop(cfg, agents, experiment.test_frames, test_port, allocator, train=False, splits=splits)
+		last_prices = {}
+		for ticker, df in experiment.test_frames.items():
+			if not df.empty and "close" in df.columns:
+				last_prices[ticker]=float(df["close"].iloc[-1])
+		#save trade history and portfolio
+		out.mkdir(parents=True, exist_ok=True)
+		test_port.save_trade_history(str(out / f"{model_type}_trades.csv"))
+		test_port.save_final_portfolio(str(out / f"{model_type}_final.csv"), last_prices)
+		#save equity
+		test_port.save_equity_curve(str(out / f"{model_type}_equity.csv"))
 		model_results.append(ModelResult(model_type=model_type, **_metrics(test_port, cfg.starting_cash)))
+		test_port.save_final_portfolio(str(out / f"{model_type}_final.csv"), last_prices)
+		print(f"{model_type} results saved in {out} directory.")
 
+	#spy control
 	spy_port = _make_portfolio(cfg, cfg.test_start)
 	_run_spy_control(experiment.spy_test, spy_port, cfg.spy_ticker)
+	spy_port.save_trade_history(str(out / "spy_control_trades.csv"))
+	spy_port.save_equity_curve(str(out / "spy_control_equity.csv"))
 	model_results.append(ModelResult(model_type="spy_control", **_metrics(spy_port, cfg.starting_cash)))
 
 	result = ExperimentResult(

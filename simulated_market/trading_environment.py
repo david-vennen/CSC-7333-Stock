@@ -7,6 +7,10 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 import os
 
+MIN_TRADE_VALUE = .0500     #dollars. Forces small trades below a 5 cents not to get recorded
+DEBUG_FAIL = False
+DEBUG_SUCCESS = True
+
 @dataclass
 class Trade:
 	'''Represents a single trade'''
@@ -32,14 +36,20 @@ class Portfolio:
 
 	def buy(self, dt:datetime.datetime, ticker:str, quantity: float, price:float)->bool:
 		'''Buy if enough cash. Returns true on success'''
-		if quantity <= 0:
+		if quantity <= 0 or price <=0:
+			if DEBUG_FAIL:
+				print(f"buy at {dt} of {ticker} escaped due to quantity ({quantity})<0 or price ({price})<0")
 			return False
 		cost = quantity * price
-		if self.cash < cost:
+		if cost < MIN_TRADE_VALUE or self.cash < cost:
+			if DEBUG_FAIL:
+				print(f"buy at {dt} of {ticker} escaped due to cost({cost})<MIN_TRADE_VALUE or self.cash ({self.cash})< cost")
 			return False
 		self.cash -= cost
 		self.stock_holdings[ticker].append((dt, quantity, price))
 		self.trade_history.append(Trade(dt, ticker, quantity, price, 'buy'))
+		if DEBUG_SUCCESS:
+			print(f"buy successful at {dt} for ticker {ticker} and price {price}")
 		return True
 
 	def sell(self, dt:datetime.datetime, ticker: str, quantity: float, price: float)-> bool:
@@ -50,11 +60,19 @@ class Portfolio:
 		'''
 		
 		if quantity <= 0 or ticker not in self.stock_holdings or not self.stock_holdings[ticker]:
+			if DEBUG_FAIL:
+				print(f"sell failed at {dt} for quantity {quantity} <0 or ticker {ticker} not in holdings or no holdings at all.")
+			return False
+		if quantity * price < MIN_TRADE_VALUE:
+			if DEBUG_FAIL:
+				print(f"sell failed at {dt} for quantity {quantity} * price {price} < MIN_TRADE_VALUE")
 			return False
 		shares_owned = self.get_total_shares(ticker)
 		actual_sold = min(quantity, shares_owned)
 
-		if actual_sold <= 0:
+		if actual_sold <= 0  or actual_sold * price < MIN_TRADE_VALUE:
+			if DEBUG_FAIL:
+				print(f"sell failed at {dt} for actual_sold {actual_sold} < 0 or actual_sold {actual_sold} * price {price} < MIN_TRADE_VALUE")
 			return False
 
 		#FIFO for accounting and calculating profit and loss
@@ -79,7 +97,8 @@ class Portfolio:
 			
 		self.cash += actual_sold * price
 		self.trade_history.append(Trade(dt, ticker, actual_sold, price, 'sell',realized_pnl=total_pnl))
-		
+		if DEBUG_SUCCESS:
+			print(f"sell successful at {dt} for ticker {ticker} at price {price} for a realized_pnl {total_pnl}")
 		return True
 
 	def payday(self, paycheck: float):
@@ -157,7 +176,39 @@ class Portfolio:
 				f"Unknown payday frequency: {freq}. "
 				"Use weekly, biweekly, twice_monthly, or monthly."
 			)
+			
+	def apply_splits(self, current_ts, splits:dict[str,Dict[str,float]])->None:
+		"""Apply any stock splits that are due on current_ts.
+		splits: {ticker:{date_str:ratio}}
+		Multiplies lot quantitites by the ratio and divides lot prices by the ratio so realized PnL stays consistent.
+		Tracks applied dates so each split fires once."""
 
+		if not splits:
+			return
+		now = pd.Timestamp(current_ts)
+		if now.tz is not None:
+			now = now.tz_localize(None)
+			date_key = now.strftime("%Y-%m-%d")
+
+			if not hasattr(self, "_applied_splits"):
+				self._applied_splits = set()
+			for ticker, date_ratios in splits.items():
+				ratio = date_ratios.get(date_key)
+				if ratio is None or ratio == 1.0:
+					continue
+				marker = (ticker, date_key)
+				if marker in self._applied_splits:
+					continue
+				lots = self.stock_holdings.get(ticker)
+				if not lots:
+					continue
+				#scale every lot: more shares, lower cost basis on split
+				self.stock_holdings[ticker]=[
+					(buy_dt, qty * ratio, price/ratio)
+					for buy_dt, qty, price in lots
+				]
+				self._applied_splits.add(marker)
+				
 	def get_current_value(self, current_prices: Dict[str, float]) -> float:
 		'''Total portfolio value = cash + market value of stock holdings'''
 		value = self.cash
@@ -297,7 +348,11 @@ class Portfolio:
 		start_val = df['portfolio_value'].iloc[0]
 		end_val = df['portfolio_value'].iloc[-1]
 		plt.annotate(f'Start: ${start_val:,.0f}',
-					 xy=(df['datetime'].iloc[-1], end_val),
+					 xy=(df['datetime'].iloc[0], start_val),
+					 xytext=(10, -15), textcoords='offset points',
+					 arrowprops=dict(arrowstyle='->', color='red'))
+		plt.annotate(f'End: ${end_val:,.0f}',
+					xy=(df['datetime'].iloc[-1], end_val),
 					 xytext=(10, -15), textcoords='offset points',
 					 arrowprops=dict(arrowstyle='->', color='red'))
 		plt.tight_layout()
