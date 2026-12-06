@@ -19,6 +19,7 @@ if __name__ == "__main__":
 	#main("experiments.configs.troubleshoot_dqn_config")
 	#main("experiments.configs.test_config_2_dqn")
 	#main("experiments.configs.test_config_2_dqn_agg")
+	#main("experiments.configs.test_config_splits")
 
 
 	#################
@@ -28,10 +29,10 @@ if __name__ == "__main__":
 	#main("experiments.configs.test_config_1")
 	#main("experiments.configs.test_config_2")
 	#main("experiments.configs.test_config_3")
-	#main("experiments.configs.test_config_4")
+	main("experiments.configs.test_config_4")
 	#main("experiments.configs.test_config_5")
 	#main("experiments.configs.test_config_6")
 	#main("experiments.configs.test_config_7")
 	#main("experiments.configs.test_config_8")
-	main("experiments.configs.test_config_9")
+	#main("experiments.configs.test_config_9")
 	

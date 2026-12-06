@@ -177,7 +177,12 @@ class Portfolio:
 				"Use weekly, biweekly, twice_monthly, or monthly."
 			)
 			
-	def apply_splits(self, current_ts, splits:dict[str,Dict[str,float]])->None:
+	def apply_splits(
+		self, 
+		current_ts, 
+		splits:dict[str,dict[str,float]],
+		current_prices: dict[str, float] | None = None,
+	)->None:
 		"""Apply any stock splits that are due on current_ts.
 		splits: {ticker:{date_str:ratio}}
 		Multiplies lot quantitites by the ratio and divides lot prices by the ratio so realized PnL stays consistent.
@@ -188,26 +193,42 @@ class Portfolio:
 		now = pd.Timestamp(current_ts)
 		if now.tz is not None:
 			now = now.tz_localize(None)
-			date_key = now.strftime("%Y-%m-%d")
+		date_key = now.strftime("%Y-%m-%d")
 
-			if not hasattr(self, "_applied_splits"):
-				self._applied_splits = set()
-			for ticker, date_ratios in splits.items():
-				ratio = date_ratios.get(date_key)
-				if ratio is None or ratio == 1.0:
+		if not hasattr(self, "_applied_splits"):
+			self._applied_splits = set()
+			
+		for ticker, date_ratios in splits.items():
+			
+			ratio = date_ratios.get(date_key)
+			if ratio is None or ratio == 1.0:
+				continue
+				
+			marker = (ticker, date_key)
+			if marker in self._applied_splits:
+				continue
+				
+			lots = self.stock_holdings.get(ticker)
+			if not lots:
+				continue
+				
+			if current_prices is not None:
+				price = current_prices.get(ticker)
+				if price is None or price <=0:
 					continue
-				marker = (ticker, date_key)
-				if marker in self._applied_splits:
-					continue
-				lots = self.stock_holdings.get(ticker)
-				if not lots:
-					continue
-				#scale every lot: more shares, lower cost basis on split
-				self.stock_holdings[ticker]=[
-					(buy_dt, qty * ratio, price/ratio)
-					for buy_dt, qty, price in lots
-				]
-				self._applied_splits.add(marker)
+				#last known cost basis (pre-split)
+				last_basis = lots[0][2] if lots else None
+				if last_basis is not None and last_basis >0:
+					#if price hsn't fallen by roughly the split ratio yet, wait
+					if price > last_basis / (ratio * .7):  #price fluctuations in addition to split means we neeed a tolerance
+						continue
+			
+			#scale every lot: more shares, lower cost basis on split
+			self.stock_holdings[ticker]=[
+				(buy_dt, qty * ratio, basis/ratio)
+				for buy_dt, qty, basis in lots
+			]
+			self._applied_splits.add(marker)
 				
 	def get_current_value(self, current_prices: Dict[str, float]) -> float:
 		'''Total portfolio value = cash + market value of stock holdings'''

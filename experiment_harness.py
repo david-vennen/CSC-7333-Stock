@@ -302,12 +302,11 @@ def _run_model_loop(
 	for i in range(len(timestamps) - 1):
 		ts, next_ts = timestamps[i], timestamps[i + 1]
 		portfolio.apply_due_paydays(ts)
-		portfolio.apply_splits(ts, splits)
-		
-		prices = {t: _price_at(frames[t], ts) for t in frames}
-		next_prices = {t: _price_at(frames[t], next_ts) for t in frames}
+		prices={t:_price_at(frames[t],ts) for t in frames}
+		next_prices = {t:_price_at(frames[t],next_ts) for t in frames}
 		if any(np.isnan(v) for v in list(prices.values()) + list(next_prices.values())):
 			continue
+		portfolio.apply_splits(ts, splits, current_prices=prices)
 
 		value_before = portfolio.get_current_value(prices)
 		trades_before = len(portfolio.trade_history)
