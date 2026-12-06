@@ -197,39 +197,49 @@ class Portfolio:
 
 		if not hasattr(self, "_applied_splits"):
 			self._applied_splits = set()
-			
+		if not hasattr(self, "_last_split_check_prices"):
+			self._last_split_check_prices = {}
+		prev_prices = self._last_split_check_prices
+
 		for ticker, date_ratios in splits.items():
-			
+
 			ratio = date_ratios.get(date_key)
 			if ratio is None or ratio == 1.0:
 				continue
-				
+
 			marker = (ticker, date_key)
 			if marker in self._applied_splits:
 				continue
-				
+
+			if current_prices is not None:
+				price = current_prices.get(ticker)
+				if price is None or price <= 0:
+					continue
+				#wait for the bar where the price actually drops by roughly the split ratio,
+				#compared with the previous bar (not the cost basis, which can be far from the current price)
+				prev = prev_prices.get(ticker)
+				if prev is not None and price > prev / (ratio * .7):  #tolerance for normal price movement
+					continue
+
+			#the split has happened: record it even if we hold no shares,
+			#so shares bought later at the post-split price are not multiplied again
+			self._applied_splits.add(marker)
+
 			lots = self.stock_holdings.get(ticker)
 			if not lots:
 				continue
-				
-			if current_prices is not None:
-				price = current_prices.get(ticker)
-				if price is None or price <=0:
-					continue
-				#last known cost basis (pre-split)
-				last_basis = lots[0][2] if lots else None
-				if last_basis is not None and last_basis >0:
-					#if price hsn't fallen by roughly the split ratio yet, wait
-					if price > last_basis / (ratio * .7):  #price fluctuations in addition to split means we neeed a tolerance
-						continue
-			
+
 			#scale every lot: more shares, lower cost basis on split
 			self.stock_holdings[ticker]=[
 				(buy_dt, qty * ratio, basis/ratio)
 				for buy_dt, qty, basis in lots
 			]
-			self._applied_splits.add(marker)
-				
+
+		if current_prices is not None:
+			for ticker, price in current_prices.items():
+				if price is not None and price > 0:
+					prev_prices[ticker] = price
+
 	def get_current_value(self, current_prices: Dict[str, float]) -> float:
 		'''Total portfolio value = cash + market value of stock holdings'''
 		value = self.cash
