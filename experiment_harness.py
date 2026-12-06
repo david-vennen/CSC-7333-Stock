@@ -36,7 +36,7 @@ from agentic_models.dqn.dqn_network import QNetwork
 from agentic_models.dqn.dqn_replay import ReplayBuffer
 from data_prep.stock_data_loader import StockDataLoader
 
-DEBUG = False
+DEBUG = True
 
 # ---------------------------------------------------------------------------
 # Config
@@ -284,8 +284,12 @@ def _run_model_loop(
 		for t, agent in agents.items():
 			if hasattr(agent, "epsilon"):
 				saved_eps[t] = agent.epsilon
-				agent.epsilon = 0.0
-				
+				agent.epsilon = max(agent.epsilon, 0.05)  #was set to zero but suffering collapse
+				#agent.epsilon = 0.0
+			if DEBUG:
+				print(hasattr(agent.state, "include_position"), getattr(agent.state,"include_position", None))
+				print(agent.epsilon)
+					
 	last_period = None
 	last_day = None
 
@@ -490,7 +494,23 @@ def _save_and_plot(result: ExperimentResult, output_dir: str) -> None:
 	fig.savefig(out / f"{result.experiment_id}_comparison.png", dpi=150, bbox_inches="tight")
 	plt.close(fig)
 
-
+def _save_config(cfg, splits, out:Path):
+	snapshot = {
+		"train_start":cfg.train_start,
+		"train_end":cfg.train_end,
+		"test_start":cfg.test_start,
+		"test_end":cfg.test_end,
+		"tickers": cfg.tickers,
+		"models_to_test": cfg.models_to_test,
+		"data_to_include":cfg.data_to_include,
+		"starting_cash": cfg.starting_cash,
+		"payday_frequency": cfg.payday_frequency,
+		"payday_amount":cfg.payday_amount,
+		"payday_anchor": cfg.payday_anchor,
+		"splits": splits,
+	}
+	(out / "config.json").write_text(json.dumps(snapshot, indent=2))
+	
 def run(experiment: PreparedExperiment, splits:Dict[str,Dict[str,float]] | None = None) -> ExperimentResult:
 
 	splits=splits or {}
@@ -501,25 +521,30 @@ def run(experiment: PreparedExperiment, splits:Dict[str,Dict[str,float]] | None 
 	t0 = time.time()
 
 	for model_type in cfg.models_to_test:
+		
 		#prep agent
 		agents = _create_agents(cfg, model_type, experiment.train_frames)
 		allocator = RankedAllocator()
+		
 		#train model
 		print(f"Training {model_type}...")
 		_run_model_loop(cfg, agents, experiment.train_frames, _make_portfolio(cfg, cfg.train_start), allocator, train=True, splits=splits)
 		#create portfolios to track trades
 		test_port = _make_portfolio(cfg, cfg.test_start)
-		#run model
+		
+		#run model (test)
 		print(f"Testing {model_type}...")
 		_run_model_loop(cfg, agents, experiment.test_frames, test_port, allocator, train=False, splits=splits)
 		last_prices = {}
 		for ticker, df in experiment.test_frames.items():
 			if not df.empty and "close" in df.columns:
 				last_prices[ticker]=float(df["close"].iloc[-1])
+				
 		#save trade history and portfolio
 		out.mkdir(parents=True, exist_ok=True)
 		test_port.save_trade_history(str(out / f"{model_type}_trades.csv"))
 		test_port.save_final_portfolio(str(out / f"{model_type}_final.csv"), last_prices)
+		
 		#save equity
 		test_port.save_equity_curve(str(out / f"{model_type}_equity.csv"))
 		model_results.append(ModelResult(model_type=model_type, **_metrics(test_port, cfg.starting_cash)))
@@ -550,6 +575,10 @@ def run(experiment: PreparedExperiment, splits:Dict[str,Dict[str,float]] | None 
 		training_time_seconds=time.time() - t0,
 	)
 	_save_and_plot(result, cfg.output_dir)
+	out = Path(cfg.output_dir) / experiment.experiment_id
+	out.mkdir(parents=True, exist_ok=True)
+	_save_config(cfg,splits, out)
+	
 	return result
 
 

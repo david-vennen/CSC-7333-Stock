@@ -1,5 +1,5 @@
 #tabularq_reward.py
-#This file wil contain the code necessary for calculating the reward for a given state for the tabularq model
+#This file wil contain the code necessary for calculating the reward for a given state for the tabularq model can be used for all q models
 
 import numpy as np
 
@@ -14,7 +14,8 @@ class QReward:
 	def __init__(
 		self,
 		realized_bonus : float = .5,
-		loss_penalty_scale: float = 1.0,
+		loss_penalty_scale: float = 1.0,      #setting for greedy epsilon experiments
+		#loss_penalty_scale: float = 0.0,       #setting for greedy
 		cost_penalty: float = .0005, # changed to match DQN, this is important when fixing the turnover
 		clip: float = .15,
 	):

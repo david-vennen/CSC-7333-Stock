@@ -23,6 +23,7 @@ class RankedAllocator:
 		#sells. highest rank sells 100% lowest rank sells 25%
 		n_sell = len(sells)
 		for i, ticker in enumerate(sells):
+			#highest rank is index 0. 1-.75*0=1. lowest rank i = n_sell -1. so 1-.75*1=.25. Everything scales between
 			fraction = 1.0-.75 * (i/max(len(sells)-1, 1))
 			shares = portfolio.get_total_shares(ticker)*fraction
 			if shares > 0:
